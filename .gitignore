@@ -182,3 +182,11 @@ cython_debug/
 
 # Generated MC-VLN data at the repository root, never the Python package.
 /dataset/
+
+# Local evaluation outputs, working copies and provider settings.
+/api_runs/
+/check/
+/code_copies/
+endpoint.txt
+.env.*
+!.env.example
