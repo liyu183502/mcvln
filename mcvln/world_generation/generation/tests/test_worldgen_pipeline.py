@@ -47,7 +47,7 @@ class PipelineTests(unittest.TestCase):
         spec = self.root / "request.json"
         first, second = self.root / "one", self.root / "two"
         spec.write_text(json.dumps(dict(seed=90, output_dir=str(first), topology="plaza_hub",
-                                        building_count=3, quota={"shipwreck": 1})), encoding="utf-8")
+                                        building_count=3, quota={"windmill": 1})), encoding="utf-8")
         args = ["generate", "--spec", spec, "--json-stdout", "--seed", "42"]
         receipt = self.cli(*args)
         self.assertEqual(receipt["seed"], 42)
@@ -65,6 +65,33 @@ class PipelineTests(unittest.TestCase):
         np.savez_compressed(second / "voxels.npz", **changed)
         with self.assertRaisesRegex(ValueError, "voxel mismatch"):
             verify_generated_map(second)
+
+    def test_legacy_and_custom_quotas(self):
+        folder = self.root / "quotas"
+        keys = ("abandoned abandoned_building cage camp_component giant_portal logs mast portal "
+                "ruined_portal shipwreck targets tent whole_ship windmill").split()
+        self.cli("generate", "--output-dir", folder, "--seed", "630415", "--safe-lava",
+                 "--building-count", len(keys), "--quota", json.dumps(dict.fromkeys(keys, 1)), "--json-stdout")
+        self.assertEqual(verify_generated_map(folder)["status"], "ok")
+        buildings = json.loads((folder / "manifest.json").read_bytes())["buildings"]
+        for key in keys:
+            self.assertTrue(any(key in b["keywords"] for b in buildings), key)
+
+    def test_district_verification_and_legacy_maps(self):
+        folder = self.root / "districts"
+        self.cli("generate", "--output-dir", folder, "--seed", "42", "--topology", "plaza_grid",
+                 "--building-count", "5", "--quota", '{"house":1,"hospital":1}', "--json-stdout")
+        path = folder / "manifest.json"
+        manifest = json.loads(path.read_bytes())
+        village = next(b for b in manifest["buildings"] if b["district"] == "rural")
+        village["district"] = "urban"
+        path.write_text(json.dumps(manifest), encoding="utf-8")
+        with self.assertRaisesRegex(ValueError, "incorrect district"):
+            verify_generated_map(folder)
+        for b in manifest["buildings"]:
+            del b["district"]
+        path.write_text(json.dumps(manifest), encoding="utf-8")
+        self.assertEqual(verify_generated_map(folder)["status"], "ok")
 
     def test_atomic_rollback(self):
         target = self.root / "map"

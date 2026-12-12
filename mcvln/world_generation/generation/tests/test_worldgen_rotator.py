@@ -52,7 +52,12 @@ class RotatorTests(unittest.TestCase):
             library = Path(tmp.name)
             build(DEFAULT_JAR, library)
         records = json.loads((library / "worldgen_templates.json").read_text(encoding="utf-8"))
-        self.assertEqual(len(records), 296)
+        if library == DEFAULT_OUTPUT:
+            self.assertEqual(len(records), 542)
+            self.assertEqual(sum(r["template_id"].startswith("minecraft:") for r in records), 296)
+            self.assertEqual(sum(r["template_id"].startswith("mcvln:") for r in records), 246)
+        else:
+            self.assertEqual(len(records), 296)  # Vanilla-only JAR fallback.
         directions = dict(north=(0, -1), east=(1, 0), south=(0, 1), west=(-1, 0))
         for r in records:
             root = read_template(library / r["structure_path"])
@@ -83,6 +88,13 @@ class RotatorTests(unittest.TestCase):
                                 self.assertEqual(upper["half"], "upper")
                                 self.assertEqual((lower["facing"], lower["hinge"]), (upper["facing"], upper["hinge"]))
                         for (x, y, z), state in grid.items():
+                            if r["template_id"].startswith("mcvln:") and "half=" in state:
+                                name, props = parse_block_state(state)
+                                if props["half"] in ("lower", "upper"):
+                                    delta = 1 if props["half"] == "lower" else -1
+                                    partner, other = parse_block_state(grid[x, y+delta, z])
+                                    self.assertEqual(partner, name)
+                                    self.assertEqual(other, dict(props, half="upper" if delta == 1 else "lower"))
                             if "_bed[" in state and "part=foot" in state:
                                 name, props = parse_block_state(state)
                                 dx, dz = directions[props["facing"]]

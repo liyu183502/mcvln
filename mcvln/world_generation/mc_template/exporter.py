@@ -130,6 +130,9 @@ def _verify_originals(directory, parsed=None):
     if not isinstance(hashes, dict):
         raise ValueError("metadata.json: 缺少 structure_sha256 映射")
     disk_paths = _nbt_paths(directory)
+    if "templates_sha256" in metadata:
+        canonical = json.dumps(records, sort_keys=True, separators=(",", ":")).encode()
+        _check_fields("metadata.json", metadata, {"templates_sha256": hashlib.sha256(canonical).hexdigest()})
     previous = ""
     seen = set()
     for i, record in enumerate(records):

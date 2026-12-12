@@ -2,10 +2,14 @@
 
 from collections import Counter
 from dataclasses import dataclass
-from math import ceil, sqrt
+from math import ceil, inf, sqrt
 
 from .geometry import (DIRECTIONS, approach, overlaps, road_box, rotate_direction, rotate_pos,
                        rotated_size, rotation_to)
+from .sampler import district
+
+# Leave the dividing street and its verges free of building footprints.
+DISTRICT_SETBACK = 4
 
 INSTANCE_FIELDS = ("template_id", "worldgen_tier", "structure_kind", "category", "subcategory",
                    "style", "abandoned", "keywords", "placement_ground_y", "placement_ground_source")
@@ -49,8 +53,9 @@ def instance(pick, entries, primary, facing, x, z, feet, number):
                               door_facing=rotate_direction(entry["door_facing"], angle),
                               outdoor_facing=direction, connected_road_segment_id=None,
                               approach_world_pos=approach(footprint, (connectors or [pos])[0], direction, feet)))
-    return dict(**{k: r[k] for k in INSTANCE_FIELDS}, instance_id=identifier,
-                origin=origin, size=list(size), bbox=bbox, footprint_xz=footprint, rotation=angle,
+    return dict(**{k: r[k] for k in INSTANCE_FIELDS},
+                **{k: r[k] for k in ("name_en", "building_ref") if k in r}, instance_id=identifier,
+                district=district(r), origin=origin, size=list(size), bbox=bbox, footprint_xz=footprint, rotation=angle,
                 palette_index=pick.palette_index, entrances=entrances,
                 primary_entrance_id=entrances[primary]["entrance_id"])
 
@@ -151,7 +156,7 @@ def _grid_streets(ring, blocks, spacing, rng):
     return streets
 
 
-def _streets(spec, topology, remaining, grid=None, rng=None):
+def _streets(spec, topology, remaining, grid, rng, mixed):
     feet = spec.surface_y + 1
     buildings, spurs = [], []
     spawn = (0, 0)
@@ -160,7 +165,10 @@ def _streets(spec, topology, remaining, grid=None, rng=None):
     if topology == "crossroads":
         streets = [Street(axis, 0, -4, 4, True, True) for axis in ("x", "z")]
     elif topology in ("plaza_hub", "plaza_grid"):
-        center = next((p for p in remaining if p.record["subcategory"] == "town_center"), None)
+        # On mixed maps the plaza is shared. Site the village center on a
+        # rural lot instead of pinning a vanilla building in the urban district.
+        center = None if mixed else next(
+            (p for p in remaining if p.record["subcategory"] == "town_center"), None)
         x0, x1, z0, z1 = -4, 4, -4, 4
         if center:
             remaining.remove(center)
@@ -190,6 +198,8 @@ def _streets(spec, topology, remaining, grid=None, rng=None):
         if grid:
             # Reserve the most restrictive lots first. Props fill small gaps last.
             remaining.sort(key=lambda p: (p.prop, -p.record["size"][0] * p.record["size"][2]))
+        if mixed:
+            remaining.sort(key=lambda p: p.record["subcategory"] != "town_center")
     else:
         groups = 3 if spec.building_count >= 12 else 2
         centers = [(i * 52, (i % 2) * 12) for i in range(groups)]
@@ -226,7 +236,7 @@ def _lanes(streets, group, ring_count, prefer_ring, template_id, loads, directio
     return [lane for _, lane in sorted(lanes)]
 
 
-def _find_lot(s, facing, sign, pick, anchor, setback, reach, reserved, buildings, feet, radius=None):
+def _find_lot(s, facing, sign, pick, anchor, setback, reach, reserved, buildings, feet, radius, x_limits):
     along = 0 if s.axis == "x" else 1
     angle = rotation_to(anchor["outdoor_facing"], facing)
     sx, _, sz = rotated_size(pick.record["size"], angle)
@@ -234,6 +244,9 @@ def _find_lot(s, facing, sign, pick, anchor, setback, reach, reserved, buildings
     offset = local[2 * along]
     depth = sz if along == 0 else sx
     near = s.fixed - setback - depth + 1 if facing in ("east", "south") else s.fixed + setback
+    xmin, xmax = x_limits
+    if along == 1 and not xmin <= near <= xmax - sx + 1:
+        return None
     movable = s.grow_lo if sign < 0 else s.grow_hi
     if movable:
         # Start at the original street junction, then scan outward past occupied lots.
@@ -242,6 +255,8 @@ def _find_lot(s, facing, sign, pick, anchor, setback, reach, reserved, buildings
         candidates = sorted(range(s.lo, s.hi + 1), key=lambda q: abs(q - (s.lo+s.hi)//2))
     for q in candidates:
         x, z = (q - offset, near) if along == 0 else (near, q - offset)
+        if not xmin <= x <= xmax - sx + 1:
+            continue
         box = {"min": [x, z], "max": [x + sx - 1, z + sz - 1]}
         if radius is not None and (min(box["min"]) <= -radius or max(box["max"]) >= radius):
             continue
@@ -264,25 +279,71 @@ def _find_lot(s, facing, sign, pick, anchor, setback, reach, reserved, buildings
     return None
 
 
+def _lot_area(pick):
+    sx, _, sz = pick.record["size"]
+    return (sx + 8) * (sz + 8)
+
+
+def _grid_split(streets, grid, share, rural, urban):
+    blocks, spacing = grid
+    radius = blocks * spacing // 2
+    # Prefer a north-south through road to a cut through the middle of a block.
+    target = round((2 * share - 1) * radius)
+    roads = {s.fixed for s in streets if s.axis == "z" and 4 < abs(s.fixed) < radius}
+    nearest = min(roads | {0}, key=lambda x: (abs(x - target), x))
+    split = nearest if abs(nearest - target) <= min(radius // 5, spacing // 3) else target
+
+    def min_width(side):
+        # Leave room for the widest mandatory lot even with a very skewed quota.
+        return max(min(p.record["size"][::2]) for p in side) + DISTRICT_SETBACK + 7
+
+    return max(min_width(rural) - radius, min(split, radius - min_width(urban)))
+
+
+def _frontages(remaining, streets, groups, grid, mixed):
+    """Assign contiguous X ranges and, on multi-cluster maps, whole street groups."""
+    if not mixed:
+        for i, pick in enumerate(remaining):
+            yield pick, i * groups // len(remaining), (-inf, inf)
+        return
+
+    rural = [p for p in remaining if district(p.record) == "rural"]
+    urban = [p for p in remaining if district(p.record) == "urban"]
+    share = sum(map(_lot_area, rural)) / sum(map(_lot_area, remaining))
+    split = _grid_split(streets, grid, share, rural, urban) if grid else 0
+    west = east = range(groups)
+    if groups > 1:
+        # The first streets in multi_cluster are the parallel cluster axes.
+        cut = max(1, min(groups - 1, round(share * groups)))
+        west, east = range(cut), range(cut, groups)
+        split = (streets[cut - 1].fixed + streets[cut].fixed) // 2
+    for side, clusters, limits in (
+        (rural, west, (-inf, split - DISTRICT_SETBACK)),
+        (urban, east, (split + DISTRICT_SETBACK, inf)),
+    ):
+        for i, pick in enumerate(side):
+            yield pick, clusters[i * len(clusters) // len(side)], limits
+
+
 def _place(spec, topology, picks, rng, grid=None):
     feet = spec.surface_y + 1
     remaining = list(picks)
-    streets, ring_count, groups, buildings, spurs, spawn = _streets(spec, topology, remaining, grid, rng)
+    mixed = len({district(p.record) for p in remaining}) > 1
+    streets, ring_count, groups, buildings, spurs, spawn = _streets(spec, topology, remaining, grid, rng, mixed)
     radius = grid[0] * grid[1] // 2 if grid else None
     reach = sum(max(p.record["size"]) + 20 for p in picks) + 80
     spur_boxes = [road_box(a, b, axis, 2) for a, b, axis, _ in spurs]
     reserved = [s.reserved(reach) for s in streets]
     loads, directions = Counter(), Counter()
-    for index, pick in enumerate(remaining):
+    for index, (pick, group, limits) in enumerate(_frontages(remaining, streets, groups, grid, mixed)):
         entries, primary = local_entrances(pick)
-        group = min(groups - 1, index * groups // len(remaining))
         setback = rng.randint(2, 3) if pick.prop else rng.randint(4, 7)
         tid = pick.record["template_id"]
         lanes = _lanes(streets, group, ring_count, index < 8, tid, loads, directions, rng, radius)
         for lane in lanes:
             j, facing, sign = lane
             lot = _find_lot(streets[j], facing, sign, pick, entries[primary], setback, reach,
-                            reserved + spur_boxes, buildings, feet, radius)
+                            reserved + spur_boxes, buildings, feet, radius, limits)
             if lot is None:
                 continue
             x, z, junction, end, axis, box = lot
@@ -307,9 +368,13 @@ def layout(spec, topology, picks, rng):
     blocks = 1 if count <= 10 else 2 if count <= 25 else 3 if count <= 45 else 4
     # Estimate occupied area including access and spacing. Increase both axes
     # together on failure, rebuilding the street reservation and all lots.
-    area = sum((p.record["size"][0] + 8) * (p.record["size"][2] + 8) for p in picks)
+    area = sum(map(_lot_area, picks))
     spacing = max(36, 2 * ceil(sqrt(area) / (2 * blocks)))
-    for extra in range(0, 33, 4):
+    # Large footprints (e.g. ships) need room for their approaches even
+    # on single-district grids. Keep the initial spacing and retry order.
+    largest = max(max(p.record["size"][::2]) for p in picks)
+    growth = max(32, 2 * (largest + 8))
+    for extra in range(0, growth + 1, 4):
         result = _place(spec, topology, picks, rng, (blocks, spacing + extra))
         if result is not None:
             return result

@@ -53,6 +53,7 @@ def template_record(entry: str, data: bytes) -> dict:
     if parsed is None:
         raise ValueError(f"{entry}: 需要结构 NBT 条目")
     template_id, relative = parsed
+    custom = template_id.startswith("mcvln:")
     classification = classify_path(template_id)
     village_house = classification["category"] == "village" and template_id.split("/")[-2] == "houses"
     use_street_links = village_house or classification["subcategory"] not in {
@@ -62,8 +63,31 @@ def template_record(entry: str, data: bytes) -> dict:
         stats = read_structure_stats(BytesIO(data), use_street_links=use_street_links)
     except (ValueError, OSError, BadZipFile, EOFError, ZlibError, RuntimeError, KeyError) as exc:
         raise ValueError(f"{entry}: {exc}") from exc
+    if custom:
+        _validate_anchors(template_id, classification, stats)
     return {"template_id": template_id, "structure_path": relative, **classification,
-            **selection(classification, stats["size"]), **stats}
+            **selection(classification, stats["size"], custom=custom), **stats}
+
+
+def _validate_anchors(template_id, classification, stats):
+    """Reject edited structures that would be silently assigned a virtual entrance."""
+    anchors = stats["jigsaws"]
+    category, use = classification["category"], classification["subcategory"]
+    if category == "road_structure" and use.startswith("inline_"):
+        orientations = {j["orientation"] for j in anchors if j["name"] == "minecraft:road"}
+        if not ({"north_up", "south_up"} <= orientations or {"east_up", "west_up"} <= orientations):
+            raise ValueError(f"{template_id}: missing paired road ports")
+        return
+    if len(anchors) != 1 or not 0 <= anchors[0]["pos"][1] <= 3:
+        raise ValueError(f"{template_id}: expected one ground connector at y=0..3")
+    j = anchors[0]
+    if category == "prop" or (use in {"statue", "bus_stop"} and j["name"] == "minecraft:bottom"):
+        valid = j["name"] == "minecraft:bottom" and j["orientation"] == "down_south"
+    else:
+        valid = (j["name"] == "minecraft:building_entrance" and j["orientation"] == "south_up"
+                 and j["final_state"] == "minecraft:air" and j["pos"][2] == stats["size"][2] - 1)
+    if not valid:
+        raise ValueError(f"{template_id}: invalid street or bottom connector")
 
 
 def read_template(jar: ZipFile, entry: str) -> tuple[dict, bytes]:
