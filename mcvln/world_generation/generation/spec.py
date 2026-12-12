@@ -2,6 +2,7 @@
 
 import argparse
 import json
+import random
 import secrets
 from dataclasses import dataclass, field, fields
 from pathlib import Path
@@ -14,6 +15,7 @@ STYLES = ("desert", "plains", "savanna", "snowy", "taiga")
 THEMES = ("single_style", "mixed_style", "frontier_abandoned", "landmark_expedition")
 LEGACY_TOPOLOGIES = ("plaza_hub", "crossroads", "multi_cluster")
 TOPOLOGIES = (*LEGACY_TOPOLOGIES, "plaza_grid")
+DISTRICT_LAYOUTS = ("rural_west", "rural_east", "rural_north", "rural_south", "rural_center", "urban_center")
 
 
 @dataclass
@@ -31,6 +33,7 @@ class WorldSpec:
     border_margin: int = 16
     safe_lava: bool = False
     overwrite: bool = False
+    district_layout: str = "auto"
 
     def __post_init__(self):
         self.library = Path(self.library).resolve()
@@ -42,9 +45,12 @@ class WorldSpec:
             if type(value) is not int or value < low or (high is not None and value > high):
                 raise ValueError(f"invalid {key}: {value!r}")
         for key, options in (("style", (*STYLES, None)), ("topology", (*TOPOLOGIES, "auto")),
-                             ("theme", (*THEMES, "auto"))):
+                             ("theme", (*THEMES, "auto")), ("district_layout", (*DISTRICT_LAYOUTS, "auto"))):
             if getattr(self, key) not in options:
                 raise ValueError(f"invalid {key}: {getattr(self, key)!r}")
+        if self.district_layout == "auto":
+            # Keep district selection independent of template sampling and placement retries.
+            self.district_layout = random.Random(f"district:{self.seed}").choice(DISTRICT_LAYOUTS)
         if not isinstance(self.quota, dict) or not all(
             isinstance(k, str) and type(v) is int and v >= 0 for k, v in self.quota.items()
         ):
@@ -71,6 +77,8 @@ class WorldSpec:
 
 def add_generate_args(parser):
     opts = parser.add_argument_group("世界生成参数")
+    opts.add_argument("--district-layout", choices=("auto", *DISTRICT_LAYOUTS), default=argparse.SUPPRESS,
+                      help="城乡相对位置，默认按种子随机选择")
     for name in ("library", "output-dir", "spec", "seed", "topology", "theme", "style",
                  "building-count", "quota", "surface-y", "road-block", "border-margin"):
         kind = int if name in {"seed", "building-count", "surface-y", "border-margin"} else str

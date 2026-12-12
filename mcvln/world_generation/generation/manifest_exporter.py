@@ -14,6 +14,8 @@ def write_manifest(path, spec, digest, topology, theme, buildings, roads, spawn,
                  superflat_layers=[dict(block="minecraft:bedrock", y_range=[0, 0]),
                                    dict(block="minecraft:dirt", y_range=[1, y-1]),
                                    dict(block=GRASS, y_range=[y, y])])
+    if {b["district"] for b in buildings} == {"rural", "urban"}:
+        world["district_layout"] = spec.district_layout
     fields = ("building_count", "quota", "style", "surface_y", "road_block", "border_margin", "safe_lava")
     manifest = dict(schema_version=1, minecraft_version="1.16.5", data_version=2586, seed=spec.seed,
                     library_jar_sha256=digest, topology=topology, theme=theme,

@@ -3,9 +3,9 @@
 from collections import deque
 from dataclasses import dataclass, field
 from math import hypot
-from typing import Any
+from typing import Any, Collection
 
-from .anchors import Anchor, _in_bounds, _is_walkable
+from .anchors import Anchor, AnchorIssue, _in_bounds, _is_walkable
 
 
 Point = tuple[int, int]
@@ -54,6 +54,7 @@ class RoadGraph:
     edges: list[RoadEdge] = field(default_factory=list)
     issues: list[RoadGraphIssue] = field(default_factory=list)
     adjacency: dict[str, list[RoadEdge]] = field(default_factory=dict)
+    skipped_entrances: list[AnchorIssue] = field(default_factory=list)
 
     def __post_init__(self):
         self.rebuild_adjacency()
@@ -101,7 +102,8 @@ def build_road_graph(
     建筑入口边：
         使用 entrance 的 connected_road_segment_id（或道路段的
         target_building_id）定位道路段，再从 approach 锚点连接到
-        道路走廊，并分别连接到该道路段两端的道路节点。
+        道路走廊，并分别连接到该道路段两端的道路节点。未指定道路的
+        次入口也可以在相同距离限制内接入附近的主路。
 
     注意：未通过物理路径验证的连接不会加入图中，只写入 issues。
     """
@@ -222,35 +224,53 @@ def build_road_graph(
             "to_anchor": end_anchor,
         }
 
-    # 将建筑外侧接近锚点连接到其声明关联的道路段。
-    building_anchors = [
-        anchor for anchor in anchor_map.values()
-        if anchor.source_kind == "building"
-    ]
+    # 只在已通过走廊验证的路段上找连接点，不借用其他建筑的专属支路。
+    by_building: dict[str, list[str]] = {}
+    public_roads: dict[Point, str] = {}
+    for segment_id in sorted(segment_info):
+        info = segment_info[segment_id]
+        owner = info["segment"].get("target_building_id")
+        if owner is not None:
+            by_building.setdefault(str(owner), []).append(segment_id)
+        elif info["segment"].get("kind", "main") == "main":
+            for point in info["corridor"]:
+                public_roads.setdefault(point, segment_id)
 
+    footprints = _building_footprints(manifest, origin)
+    occupied = {a.grid_pos for a in anchor_map.values() if a.grid_pos is not None}
+    building_anchors = [a for a in anchor_map.values() if a.source_kind == "building"]
     for anchor in building_anchors:
-        connected_segment_ids = set()
+        start = anchor.grid_pos
+        if start is None:
+            continue
+
+        optional = anchor.metadata.get("optional_entrance", False)
+        connected_segment_ids = by_building.get(anchor.source_id, [])
         if anchor.connected_road_segment_id:
-            connected_segment_ids.add(anchor.connected_road_segment_id)
+            connected_segment_ids = [anchor.connected_road_segment_id]
 
-        # target_building_id 是道路段可选语义字段，可作为关联信息的补充。
-        for segment_id, info in segment_info.items():
-            target_building_id = info["segment"].get("target_building_id")
-            if target_building_id is not None and str(target_building_id) == anchor.source_id:
-                connected_segment_ids.add(segment_id)
-
-        if not connected_segment_ids:
+        inferred = None
+        if optional:
+            # 建筑关联的是主入口支路，侧门可能面向另一条街。依次尝试
+            # 本建筑道路与公共主路，均须通过有限距离的可通行网格搜索。
+            own_roads = {p: sid for sid in connected_segment_ids if sid in segment_info
+                         for p in segment_info[sid]["corridor"]}
+            connected_segment_ids = []
+            for roads in (own_roads, public_roads):
+                if roads:
+                    inferred = _bfs_to_set(start, roads, grid_map, max_connector_distance,
+                                           footprints, occupied)
+                    if inferred:
+                        connected_segment_ids = [roads[inferred[-1]]]
+                        break
+        elif not connected_segment_ids:
             graph.issues.append(
                 RoadGraphIssue(anchor.anchor_id, "no connected road segment is specified")
             )
             continue
 
-        start = anchor.grid_pos
-        if start is None:
-            continue
-
         attached = False
-        for segment_id in sorted(connected_segment_ids):
+        for segment_id in connected_segment_ids:
             info = segment_info.get(segment_id)
             if info is None:
                 graph.issues.append(
@@ -262,7 +282,7 @@ def build_road_graph(
                 continue
 
             corridor = info["corridor"]
-            connector = _bfs_to_set(
+            connector = inferred or _bfs_to_set(
                 start,
                 corridor,
                 grid_map,
@@ -291,6 +311,8 @@ def build_road_graph(
                     allowed=corridor,
                 )
                 if road_path is None:
+                    if optional:
+                        continue
                     graph.issues.append(
                         RoadGraphIssue(
                             anchor.anchor_id,
@@ -302,6 +324,8 @@ def build_road_graph(
 
                 full_path = connector + road_path[1:]
                 if len(full_path) < 2:
+                    continue
+                if optional and not occupied.isdisjoint(full_path[1:-1]):
                     continue
 
                 graph.edges.append(
@@ -315,13 +339,31 @@ def build_road_graph(
                 )
                 attached = True
 
-        if not attached:
+        if not attached and optional:
+            del graph.anchors[anchor.anchor_id]
+            graph.skipped_entrances.append(AnchorIssue(
+                anchor.anchor_id, f"no reachable road within {max_connector_distance} blocks"
+            ))
+        elif not attached:
             graph.issues.append(
                 RoadGraphIssue(anchor.anchor_id, "building approach could not be attached")
             )
 
     graph.rebuild_adjacency()
     return graph
+
+
+def _building_footprints(manifest: dict, origin: tuple[int, int, int]) -> list[tuple[int, int, int, int]]:
+    """保留闭区间边界，避免从侧门穿过可站立的建筑内部抄近路。"""
+    ox, _, oz = origin
+    boxes = []
+    for _, building in _records(manifest.get("buildings")):
+        box = building.get("footprint_xz") or building.get("bbox")
+        if isinstance(box, dict):
+            lo, hi = _coordinate(box.get("min"), 0), _coordinate(box.get("max"), 0)
+            if lo and hi:
+                boxes.append((lo[0] - ox, lo[1] - oz, hi[0] - ox, hi[1] - oz))
+    return boxes
 
 
 def _records(value: Any, id_keys: tuple[str, ...] = ()) -> list[tuple[str | None, dict]]:
@@ -499,11 +541,19 @@ def _bfs_path(
 
 def _bfs_to_set(
     start: Point,
-    targets: set[Point],
+    targets: Collection[Point],
     grid_map: Any,
     max_distance: int,
+    footprints: Collection[tuple[int, int, int, int]] = (),
+    occupied: Collection[Point] = (),
 ) -> list[Point] | None:
     """在全体可通行格中寻找入口到道路走廊的有限长度连接。"""
+    def inside_building(point: Point) -> bool:
+        x, z = point
+        return any(x0 <= x <= x1 and z0 <= z <= z1 for x0, z0, x1, z1 in footprints)
+
+    if inside_building(start):
+        return None
     if start in targets:
         return [start]
     if not _is_walkable(grid_map, start):
@@ -519,7 +569,7 @@ def _bfs_to_set(
             continue
 
         for nxt in _walkable_neighbors(grid_map, current):
-            if nxt in parent:
+            if nxt in parent or inside_building(nxt):
                 continue
 
             parent[nxt] = current
@@ -528,7 +578,9 @@ def _bfs_to_set(
             if nxt in targets:
                 return _restore_path(parent, nxt)
 
-            queue.append(nxt)
+            # 长路线不允许边的中间格跨过其他锚点。
+            if nxt not in occupied:
+                queue.append(nxt)
 
     return None
 

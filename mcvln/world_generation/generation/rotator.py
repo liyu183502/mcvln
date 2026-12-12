@@ -36,6 +36,15 @@ def rotate_properties(props, angle):
         result["facing"] = rotate_direction(result["facing"], angle)
     if angle in (90, 270) and result.get("axis") in ("x", "z"):
         result["axis"] = "z" if result["axis"] == "x" else "x"
+    # Rail shape is a direction pair. Preserve stair shapes such as inner_right.
+    shape = result.get("shape", "")
+    if shape in ("north_south", "east_west") and angle in (90, 270):
+        result["shape"] = "east_west" if shape == "north_south" else "north_south"
+    elif shape.startswith("ascending_"):
+        result["shape"] = "ascending_" + rotate_direction(shape[10:], angle)
+    elif shape in ("north_east", "north_west", "south_east", "south_west"):
+        parts = [rotate_direction(d, angle) for d in shape.split("_")]
+        result["shape"] = "_".join(parts if parts[0] in ("north", "south") else parts[::-1])
     if result.get("rotation", "").isdigit():
         result["rotation"] = str((int(result["rotation"]) + angle // 90 * 4) % 16)
     return result
