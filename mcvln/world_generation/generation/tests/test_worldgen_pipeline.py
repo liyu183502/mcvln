@@ -47,11 +47,13 @@ class PipelineTests(unittest.TestCase):
         spec = self.root / "request.json"
         first, second = self.root / "one", self.root / "two"
         spec.write_text(json.dumps(dict(seed=90, output_dir=str(first), topology="plaza_hub",
-                                        building_count=3, quota={"windmill": 1})), encoding="utf-8")
+                                        building_count=3, quota={"house": 1, "windmill": 1})), encoding="utf-8")
         args = ["generate", "--spec", spec, "--json-stdout", "--seed", "42"]
         receipt = self.cli(*args)
         self.assertEqual(receipt["seed"], 42)
         self.assertEqual(Path(receipt["output_dir"]), first)
+        manifest = json.loads((first / "manifest.json").read_bytes())
+        self.assertEqual(manifest["world"]["district_layout"], WorldSpec(first, seed=42).district_layout)
         self.assertEqual(self.cli("verify-map", "--map-dir", first, "--json-stdout")["status"], "ok")
         self.cli(*args, "--output-dir", second)
         self.assertEqual((first / "manifest.json").read_bytes(), (second / "manifest.json").read_bytes())
@@ -77,12 +79,35 @@ class PipelineTests(unittest.TestCase):
         for key in keys:
             self.assertTrue(any(key in b["keywords"] for b in buildings), key)
 
+    def test_center_and_single_district_manifests(self):
+        for name, quota in (("mixed", {"house": 1, "windmill": 1}), ("single", {"house": 2})):
+            with self.subTest(name=name):
+                folder = self.root / name
+                self.cli("generate", "--output-dir", folder, "--seed", "42", "--topology", "plaza_grid",
+                         "--building-count", "2", "--quota", json.dumps(quota),
+                         "--district-layout", "urban_center", "--json-stdout")
+                world = json.loads((folder / "manifest.json").read_bytes())["world"]
+                if name == "mixed":
+                    self.assertEqual(world["district_layout"], "urban_center")
+                else:
+                    self.assertNotIn("district_layout", world)
+                self.assertEqual(verify_generated_map(folder)["status"], "ok")
+
     def test_district_verification_and_legacy_maps(self):
         folder = self.root / "districts"
         self.cli("generate", "--output-dir", folder, "--seed", "42", "--topology", "plaza_grid",
-                 "--building-count", "5", "--quota", '{"house":1,"hospital":1}', "--json-stdout")
+                 "--building-count", "5", "--quota", '{"house":1,"hospital":1}',
+                 "--district-layout", "rural_west", "--json-stdout")
         path = folder / "manifest.json"
         manifest = json.loads(path.read_bytes())
+        self.assertEqual(manifest["world"]["district_layout"], "rural_west")
+        manifest["world"]["district_layout"] = "rural_east"
+        path.write_text(json.dumps(manifest), encoding="utf-8")
+        with self.assertRaisesRegex(ValueError, "district"):
+            verify_generated_map(folder)
+        del manifest["world"]["district_layout"]
+        path.write_text(json.dumps(manifest), encoding="utf-8")
+        self.assertEqual(verify_generated_map(folder)["status"], "ok")
         village = next(b for b in manifest["buildings"] if b["district"] == "rural")
         village["district"] = "urban"
         path.write_text(json.dumps(manifest), encoding="utf-8")

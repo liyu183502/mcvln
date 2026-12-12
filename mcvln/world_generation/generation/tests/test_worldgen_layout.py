@@ -1,14 +1,14 @@
 import json
 import random
 import unittest
-from itertools import combinations
+from itertools import combinations, product
 
 from utils.config import DEFAULT_OUTPUT
 from mc_template.classifier import worldgen_templates
 from generation.geometry import overlaps
 from generation.layout import layout
 from generation.sampler import sample
-from generation.spec import STYLES, TOPOLOGIES, WorldSpec
+from generation.spec import DISTRICT_LAYOUTS, STYLES, TOPOLOGIES, WorldSpec
 
 
 @unittest.skipUnless((DEFAULT_OUTPUT / "worldgen_templates.json").exists(), "requires a template index")
@@ -77,20 +77,51 @@ class LayoutTests(unittest.TestCase):
             _, theme, _ = sample(WorldSpec(theme="auto", building_count=3), reduced, random.Random(seed))
             self.assertNotEqual(theme, "frontier_abandoned")
 
+    def test_seeded_district_layout(self):
+        modes = {WorldSpec(output_dir="unused", seed=i).district_layout for i in range(100)}
+        self.assertEqual(modes, set(DISTRICT_LAYOUTS))
+        self.assertEqual(modes, {"rural_west", "rural_east", "rural_north", "rural_south",
+                                 "rural_center", "urban_center"})
+        with self.assertRaisesRegex(ValueError, "district_layout"):
+            WorldSpec(output_dir="unused", district_layout="diagonal")
+        opts = dict(seed=42, building_count=6, quota={"house": 2, "windmill": 2})
+        chosen = WorldSpec(output_dir="unused", **opts).district_layout
+        self.assertEqual(self.draw(**opts), self.draw(**opts, district_layout=chosen))
+
+    def assert_district_clearance(self, buildings, mode):
+        regions = {"rural": [], "urban": []}
+        for b in buildings:
+            expected = "urban" if b["template_id"].startswith("mcvln:") else "rural"
+            self.assertEqual(b["district"], expected)
+            regions[expected].append(b["footprint_xz"])
+        rural, urban = regions["rural"], regions["urban"]
+        if mode.endswith("_center"):
+            inner, outer = (rural, urban) if mode == "rural_center" else (urban, rural)
+
+            # A box can straddle either axis, so its nearest point need not be a corner.
+            def nearest_radius(box):
+                xmin, zmin = box["min"]
+                xmax, zmax = box["max"]
+                return max(0, xmin, zmin, -xmax, -zmax)
+
+            farthest = max(abs(v) for box in inner for v in box["min"] + box["max"])
+            nearest = min(map(nearest_radius, outer))
+            self.assertGreaterEqual(nearest - farthest, 8)
+        else:
+            axis = 0 if mode in ("rural_west", "rural_east") else 1
+            low, high = (rural, urban) if mode in ("rural_west", "rural_north") else (urban, rural)
+            self.assertGreaterEqual(min(b["min"][axis] for b in high) - max(b["max"][axis] for b in low), 8)
+
     def test_separate_districts(self):
         # Include explicit props, the village center and an urban landmark.
         quota = {"town_center": 1, "house": 2, "clock_tower": 1, "windmill": 2,
                  "decoration": 1, "park_bench": 1}
-        for topology in (*TOPOLOGIES, "auto"):
-            with self.subTest(topology=topology):
+        for topology, mode in product((*TOPOLOGIES, "auto"), DISTRICT_LAYOUTS):
+            with self.subTest(topology=topology, district_layout=mode):
                 buildings, roads, spawn = self.draw(seed=42, topology=topology, building_count=24,
-                                                    style="plains", theme="mixed_style", quota=quota)
-                west = [b for b in buildings if b["template_id"].startswith("minecraft:")]
-                east = [b for b in buildings if b["template_id"].startswith("mcvln:")]
-                self.assertEqual({b["district"] for b in west}, {"rural"})
-                self.assertEqual({b["district"] for b in east}, {"urban"})
-                self.assertGreaterEqual(min(b["footprint_xz"]["min"][0] for b in east)
-                                        - max(b["footprint_xz"]["max"][0] for b in west), 8)
+                                                    style="plains", theme="mixed_style", quota=quota,
+                                                    district_layout=mode)
+                self.assert_district_clearance(buildings, mode)
                 graph = {tuple(n["world_pos"]): set() for n in roads["nodes"]}
                 for segment in roads["segments"]:
                     a, b = map(tuple, segment["centerline"])

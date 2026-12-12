@@ -10,10 +10,10 @@ import numpy as np
 from utils.nbt import read_root
 from .anvil_exporter import DATA_VERSION, decode_region_blocks
 from .geometry import approach, overlaps, road_box
-from .layout import DISTRICT_SETBACK, INSTANCE_FIELDS
+from .layout import DISTRICT_SETBACK, INSTANCE_FIELDS, district_order, district_span
 from .sampler import district
 from .rotator import FORBIDDEN
-from .spec import THEMES, TOPOLOGIES
+from .spec import DISTRICT_LAYOUTS, THEMES, TOPOLOGIES
 
 
 def require(condition, message):
@@ -163,14 +163,23 @@ def _buildings(manifest, by_id, segments):
         direction = {"north": dz < 0 and dx == 0, "east": dx > 0 and dz == 0,
                      "south": dz > 0 and dx == 0, "west": dx < 0 and dz == 0}
         require(direction.get(e["outdoor_facing"]), f"{bid}: spur faces away from entrance")
-    # Older maps do not carry district labels and can still be replayed.
-    if any("district" in b for b in buildings):
+    # Early maps lack labels. The first labeled maps always put rural lots in the west.
+    if "district_layout" in world or any("district" in b for b in buildings):
+        mode = world.get("district_layout", "rural_west")
+        require(mode in DISTRICT_LAYOUTS, "invalid district layout")
+        axis, first = district_order(mode)
+        low, high = [], []
         for b in buildings:
             require(b.get("district") == district(b), f"{b['instance_id']}: incorrect district")
-        west = [b["footprint_xz"]["max"][0] for b in buildings if b["district"] == "rural"]
-        east = [b["footprint_xz"]["min"][0] for b in buildings if b["district"] == "urban"]
-        if west and east:
-            require(max(west) + 2 * DISTRICT_SETBACK <= min(east), "district footprints overlap or lack clearance")
+            start, end = district_span(b["footprint_xz"], axis)
+            if b["district"] == first:
+                low.append(end)
+            else:
+                high.append(start)
+        if low and high:
+            require(max(low) + 2 * DISTRICT_SETBACK <= min(high), "district layout or clearance mismatch")
+        else:
+            require("district_layout" not in world, "unexpected layout on a single-district map")
     for a, b in combinations(buildings, 2):
         gap = 2 if "prop" in (a["worldgen_tier"], b["worldgen_tier"]) else 4
         require(not overlaps(a["footprint_xz"], b["footprint_xz"], gap),
