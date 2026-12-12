@@ -634,11 +634,15 @@ def generate_routes(config: RouteConfig) -> RouteGenerationResult:
     else:
         road_segments_in_manifest = 0
 
+    skipped = anchor_result.skipped_entrances + graph.skipped_entrances
     report = {
         "world_id": config.world_id,
         "seed": config.seed,
-        "total_anchors": len(anchor_result.anchors) + len(anchor_result.issues),
-        "valid_anchors": len(anchor_result.anchors),
+        "total_anchors": len(graph.anchors) + len(anchor_result.issues) + len(skipped),
+        "valid_anchors": len(graph.anchors),
+        "skipped_entrances": [
+            {"anchor_id": item.anchor_id, "reason": item.reason} for item in skipped
+        ],
         "anchor_issues": [
             {"anchor_id": issue.anchor_id, "reason": issue.reason}
             for issue in anchor_result.issues

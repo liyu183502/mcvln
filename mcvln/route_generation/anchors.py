@@ -40,6 +40,7 @@ class AnchorResult:
 
     anchors: list[Anchor]
     issues: list[AnchorIssue]
+    skipped_entrances: list[AnchorIssue] = field(default_factory=list)
 
 
 def _records(value: Any, id_keys: tuple[str, ...] = ()) -> list[tuple[str | None, dict]]:
@@ -203,6 +204,7 @@ def extract_candidate_anchors(
 
     candidates: list[Anchor] = []
     issues: list[AnchorIssue] = []
+    skipped: list[AnchorIssue] = []
     used_ids: set[str] = set()
 
     def add(anchor: Anchor):
@@ -231,22 +233,6 @@ def extract_candidate_anchors(
         for entrance_index, (entrance_mapping_id, entrance) in enumerate(
             _records(entrances, ("entrance_id", "id"))
         ):
-            approach = entrance.get("approach_world_pos")
-            world_pos = _world_position(approach, feet_y)
-
-            if world_pos is None:
-                entrance_id = entrance.get(
-                    "entrance_id",
-                    entrance.get("id", entrance_mapping_id or f"index_{entrance_index}"),
-                )
-                issues.append(
-                    AnchorIssue(
-                        f"building:{building_id}:entrance:{entrance_id}",
-                        "missing or invalid approach_world_pos",
-                    )
-                )
-                continue
-
             entrance_id_value = entrance.get(
                 "entrance_id",
                 entrance.get("id", entrance_mapping_id),
@@ -257,6 +243,24 @@ def extract_candidate_anchors(
 
             anchor_id = f"building:{building_id}:entrance:{entrance_id_value}"
             connected_segment = entrance.get("connected_road_segment_id")
+            # 生成器保留所有门的语义信息，只有主入口保证铺有支路。
+            # 旧清单未标明主次时沿用原来的严格校验。
+            secondary = (
+                entrance.get("is_primary") is not True
+                and (primary_id is None or str(entrance_id_value) != str(primary_id))
+                and (primary_id is not None or entrance.get("is_primary") is False)
+            )
+            optional = secondary and connected_segment is None
+            role = entrance.get("role")
+            if optional and role in ("interior", "upper_level", "damaged", "unknown"):
+                skipped.append(AnchorIssue(anchor_id, f"non-navigable entrance role: {role}"))
+                continue
+
+            world_pos = _world_position(entrance.get("approach_world_pos"), feet_y)
+            if world_pos is None:
+                issues.append(AnchorIssue(anchor_id, "missing or invalid approach_world_pos"))
+                continue
+
             if connected_segment is None:
                 connected_segment = building.get("connected_road_segment_id")
 
@@ -267,6 +271,7 @@ def extract_candidate_anchors(
                     str(primary_id) if primary_id is not None else None
                 ),
                 "entrance_index": entrance_index,
+                "optional_entrance": optional,
             }
 
             add(
@@ -287,7 +292,7 @@ def extract_candidate_anchors(
     road_network = manifest.get("road_network", {})
     if not isinstance(road_network, dict):
         issues.append(AnchorIssue("road_network", "road_network must be an object"))
-        return AnchorResult(candidates, issues)
+        return AnchorResult(candidates, issues, skipped)
 
     raw_nodes = road_network.get("nodes", [])
     raw_segments = road_network.get("segments", [])
@@ -365,7 +370,7 @@ def extract_candidate_anchors(
             )
         )
 
-    return AnchorResult(candidates, issues)
+    return AnchorResult(candidates, issues, skipped)
 
 
 def validate_anchors(
@@ -430,6 +435,7 @@ def extract_and_validate_anchors(
     return AnchorResult(
         anchors=validated.anchors,
         issues=extracted.issues + validated.issues,
+        skipped_entrances=extracted.skipped_entrances,
     )
 
 
